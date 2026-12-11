@@ -5,7 +5,8 @@
 职责：
 1. 解析 UI 中填写的时间字符串（如 "08:00:01"）；
 2. 计算目标时刻（只填时分秒时默认今天，今天已过则顺延到明天）；
-3. 把剩余秒数格式化为 HH:MM:SS 供界面倒计时显示。
+3. 把时间格式化为 HH:MM:SS.mmm，并把剩余时间格式化为
+   HH:MM:SS.mmm 供界面倒计时显示。
 
 本模块不依赖 Kivy，方便在电脑端直接单元测试。
 """
@@ -24,6 +25,57 @@ TIME_FORMATS = (
 
 # strptime 只解析时分秒时，年份会是 1900，以此判断"纯时间"输入
 _TIME_ONLY_MARKER_YEAR = 1900
+
+
+def sale_window_bounds(moment):
+    """
+    返回 moment 所在的抢购窗口 (开始, 结束)；不在窗口内返回 None。
+
+    窗口口径来自 config.SALE_WINDOWS：09:00–10:00、20:00–21:00。
+    上报按「场次结束时刻」触发，所以需要拿到窗口的结束时间。
+    """
+    from config import SALE_WINDOWS
+
+    for start_h, start_m, end_h, end_m in SALE_WINDOWS:
+        start = moment.replace(
+            hour=start_h, minute=start_m, second=0, microsecond=0
+        )
+        end = moment.replace(
+            hour=end_h, minute=end_m, second=0, microsecond=0
+        )
+        if start <= moment < end:
+            return start, end
+    return None
+
+
+def session_end_text(moment):
+    """
+    返回 moment 所在场次的结束时刻文本（"YYYY-MM-DD HH:MM:SS"）。
+
+    不在窗口内时：上午场之前的时刻归到上午场，其余归到晚上场，
+    保证任何一次武装都能算出一个"该在哪一刻上报"。
+    """
+    bounds = sale_window_bounds(moment)
+    if bounds is not None:
+        return bounds[1].strftime(u"%Y-%m-%d %H:%M:%S")
+    from config import SALE_WINDOWS
+
+    morning_end = moment.replace(
+        hour=SALE_WINDOWS[0][2], minute=SALE_WINDOWS[0][3],
+        second=0, microsecond=0,
+    )
+    if moment < morning_end:
+        return morning_end.strftime(u"%Y-%m-%d %H:%M:%S")
+    evening_end = moment.replace(
+        hour=SALE_WINDOWS[-1][2], minute=SALE_WINDOWS[-1][3],
+        second=0, microsecond=0,
+    )
+    if moment >= evening_end:
+        # 晚上场已过 → 下一场是明天上午，结束时刻即明天 10:00
+        return (morning_end + timedelta(days=1)).strftime(
+            u"%Y-%m-%d %H:%M:%S"
+        )
+    return evening_end.strftime(u"%Y-%m-%d %H:%M:%S")
 
 
 def parse_target_time(text, now=None):
@@ -69,12 +121,31 @@ def parse_target_time(text, now=None):
     return parsed
 
 
+def format_time_ms(moment):
+    """格式化为 HH:MM:SS.mmm，固定保留三位毫秒。"""
+    return moment.strftime(u"%H:%M:%S.%f")[:-3]
+
+
+def format_datetime_ms(moment):
+    """格式化为 YYYY-MM-DD HH:MM:SS.mmm，固定保留三位毫秒。"""
+    return moment.strftime(u"%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+
 def format_remaining(seconds):
-    """把剩余秒数格式化为 HH:MM:SS"""
+    """把剩余秒数格式化为 HH:MM:SS（兼容原调用方）。"""
     seconds = max(0, int(seconds))
     hours, remainder = divmod(seconds, 3600)
     minutes, secs = divmod(remainder, 60)
     return u"%02d:%02d:%02d" % (hours, minutes, secs)
+
+
+def format_remaining_ms(seconds):
+    """把剩余秒数格式化为 HH:MM:SS.mmm，负数按零处理。"""
+    total_ms = max(0, int(round(float(seconds) * 1000.0)))
+    total_seconds, millis = divmod(total_ms, 1000)
+    hours, remainder = divmod(total_seconds, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return u"%02d:%02d:%02d.%03d" % (hours, minutes, secs, millis)
 
 
 def next_slot(now=None):

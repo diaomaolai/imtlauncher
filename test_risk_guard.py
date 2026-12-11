@@ -17,7 +17,7 @@ from datetime import datetime
 
 import risk_guard
 from config import RISK_KILL_TEXTS
-from flow_core import FlowCore, NAVIGATE_IGOU
+from flow_core import FlowCore, NAVIGATE_IGOU, RAPID_BUY
 from risk_guard import RiskGuardian, in_sale_window
 
 MOUTAI = u"com.moutai.mall"
@@ -143,6 +143,32 @@ class RecoverTest(unittest.TestCase):
         self.assertEqual(len(launches), 1, u"应该重拉一次")
         self.assertEqual(len(flow.force_calls), 1, u"应该通知状态机回 NAV")
         self.assertEqual(guardian.relaunch_count, 1)
+
+    def test_real_flow_recovery_is_consumed_by_main_update(self):
+        """守护线程只排队；同一拍主循环才执行 NAV 复位。"""
+        bridge = FakeBridge([], MOUTAI)
+        flow = FlowCore(bridge, None)
+        flow.state = RAPID_BUY
+        guardian = RiskGuardian(
+            bridge, flow, None, lambda: True, cooldown=0, max_relaunch=6,
+        )
+        guardian._stop = FakeStop()
+
+        self.assertTrue(guardian.recover(u"排队测试"))
+        self.assertEqual(flow.state, RAPID_BUY, u"recover 不得跨线程改状态")
+        self.assertEqual(flow._risk_kills, 0)
+        flow.update(0.02, MORNING)
+        self.assertEqual(flow.state, NAVIGATE_IGOU)
+        self.assertEqual(flow._risk_kills, 1)
+        self.assertIsNone(flow._risk_restart_request)
+
+    def test_duplicate_restart_requests_are_coalesced(self):
+        flow = FlowCore(FakeBridge(), None)
+        flow.state = RAPID_BUY
+        self.assertTrue(flow.request_restart_to_nav(u"第一次"))
+        self.assertFalse(flow.request_restart_to_nav(u"第二次"))
+        flow.update(0.02, MORNING)
+        self.assertEqual(flow._risk_kills, 1)
 
     def test_no_launch_after_flow_done(self):
         bridge = FakeBridge([], MOUTAI)

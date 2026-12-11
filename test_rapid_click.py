@@ -113,6 +113,12 @@ class RapidClickTest(unittest.TestCase):
         for _ in range(steps):
             self.flow.update(dt, self.now)
 
+    def test_reenter_threshold_is_30_to_40(self):
+        """每轮自动切年份阈值必须在 30～40 次闭区间内。"""
+        for _ in range(100):
+            self.assertGreaterEqual(flow_core.rapid_reenter_count(), 30)
+            self.assertLessEqual(flow_core.rapid_reenter_count(), 40)
+
     def test_interval_is_independent_random(self):
         """3 秒 / 0.5 秒间隔：首点 + 约 6 次 = 7 次左右"""
         self._run(3.0)

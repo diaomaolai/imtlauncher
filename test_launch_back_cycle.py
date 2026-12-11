@@ -179,25 +179,34 @@ class TimedPhone(FakePhone):
         self.now_ref = now_ref
         # 按钮上的投放时间与目标时刻一致（如 09:03）
         self.time_text = target.strftime(u"%H:%M")
+        # 只有「整点后切换过 SKU」按钮才会刷新成可点
+        self.live = False
 
     def _texts(self):
         texts = set(super(TimedPhone, self)._texts())
         if self.page == u"detail":
             texts.discard(u"立即抢购")
             texts.discard(u"售罄")
-            if self.now_ref[0] < self.target:
-                texts.add(self.time_text + u"投放")
-            else:
+            if self.live:
                 texts.add(u"立即抢购")
+            else:
+                texts.add(self.time_text + u"投放")
         return texts
 
     def find_exact_regex_texts(self, regex):
-        # 到点前整段匹配返回投放时间；到点后页面已刷新成「立即抢购」
-        return [] if self.now_ref[0] >= self.target else [self.time_text]
+        # 未刷新前，整段匹配读到的是投放时间
+        return [] if self.live else [self.time_text]
 
     def _click(self, text):
         if text in BUY_NOW_TEXTS and self.page == u"detail":
             self.buy_clicks += 1
+            return True
+        if text in YEAR_CHOICES and self.page == u"detail":
+            # 切 SKU：数量回默认；整点之后切才算真正刷新按钮
+            self.year_clicks += 1
+            self.qty = 2
+            if self.now_ref[0] >= self.target:
+                self.live = True
             return True
         return super(TimedPhone, self)._click(text)
 
@@ -288,8 +297,8 @@ class LaunchBackCycleTest(unittest.TestCase):
 
         now = START
         for _ in range(200000):
+            now_ref[0] = now          # 假手机与状态机看到同一时刻
             flow.update(DT, now)
-            now_ref[0] = now
             if flow.state == RAPID_BUY and phone.buy_clicks > 0:
                 break
             now += timedelta(seconds=DT)
@@ -297,7 +306,8 @@ class LaunchBackCycleTest(unittest.TestCase):
         self.assertEqual(flow.state, RAPID_BUY, u"应进入连点")
         self.assertEqual(phone.product_clicks, 1, u"只进一次详情")
         self.assertEqual(phone.back_count, 0, u"全程不返回上一层")
-        self.assertGreaterEqual(phone.year_clicks, 3, u"应切出去再切回来")
+        # 切出去 1 次 + 到点点回 1 次 = 2 次年份点击
+        self.assertEqual(phone.year_clicks, 2, u"切出去再切回来")
         self.assertGreaterEqual(phone.buy_clicks, 1, u"应点到立即抢购")
         self.assertEqual(phone.qty, QTY_TARGET, u"切回后数量要重新改到 6")
 

@@ -12,6 +12,8 @@ from datetime import datetime
 from scheduler import (
     parse_target_time,
     format_remaining,
+    format_remaining_ms,
+    format_time_ms,
     next_slot,
     next_two_minute_mark,
 )
@@ -58,6 +60,17 @@ class SchedulerTest(unittest.TestCase):
 
     def test_format_remaining(self):
         self.assertEqual(format_remaining(3661), u"01:01:01")
+
+    def test_millisecond_formats(self):
+        moment = datetime(2026, 11, 4, 14, 6, 1, 123456)
+        self.assertEqual(format_time_ms(moment), u"14:06:01.123")
+        self.assertEqual(format_remaining_ms(3661.234), u"01:01:01.234")
+        self.assertEqual(format_remaining_ms(-0.1), u"00:00:00.000")
+
+    def test_parse_target_time_preserves_milliseconds(self):
+        now = datetime(2026, 11, 4, 14, 0, 0)
+        target = parse_target_time(u"14:06:00.350", now)
+        self.assertEqual(target, datetime(2026, 11, 4, 14, 6, 0, 350000))
 
     def test_next_slot(self):
         now = datetime(2026, 11, 4, 9, 7, 0)

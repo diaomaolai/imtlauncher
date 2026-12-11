@@ -9,8 +9,8 @@ i茅台助手 - 主入口（Buildozer 要求入口文件名必须为 main.py）
    剩余次数/到期时间；同时补报上一场未上报的抢购记录；
 3. 点「设置定时」前再次 POST /api/card/login 校验卡密有效，
    通过才启动抢购流程；
-4. 抢购成功（购买弹窗出现）：rush-record(status=1) 上报，
-   随后 decrease 扣一次；失败记录本地保留，下次登录补报 0；
+4. 每日上午／晚上两场分别记录结果，在各自结束时刻（10:00／21:00）
+   通过 rush-record 上报；成功场 decrease 扣一次，失败或逾期场保留补报；
 5. 抢购流程（i购→经典→飞天→详情按钮）见 flow_core.py。
 """
 
@@ -33,12 +33,14 @@ from flow_core import (
     READ_DETAIL,
     SELECT_YEAR,
     SELECT_QTY,
+    REFRESH_YEAR,
     WAIT_DETAIL,
     WAIT_TIME,
     WAIT_VERIFY,
 )
 from scheduler import (
-    parse_target_time, format_remaining, next_slot, next_two_minute_mark
+    parse_target_time, format_time_ms, format_datetime_ms,
+    format_remaining_ms, next_slot, next_two_minute_mark, session_end_text,
 )
 import time_sync
 from app_logger import AppLogger
@@ -139,13 +141,14 @@ class FlowWorker(threading.Thread):
                 self.stop_event.wait(0.01)
             elif self.flow.state == WAIT_TIME:
                 target = self.flow.session_target
-                if target is not None and datetime.now() < \
+                if target is not None and now_dt < \
                         target - timedelta(seconds=1):
                     self.stop_event.wait(0.2)
                 else:
                     self.stop_event.wait(0.02)
             elif self.flow.state in (
-                SELECT_YEAR, SELECT_QTY, WAIT_VERIFY, WAIT_DETAIL,
+                SELECT_YEAR, SELECT_QTY, REFRESH_YEAR,
+                WAIT_VERIFY, WAIT_DETAIL,
             ):
                 self.stop_event.wait(0.02)
             elif self.flow.state == READ_DETAIL:
@@ -243,8 +246,12 @@ class IMtAssistantApp(App):
             is_running_fn=self._is_flow_running,
             autostart_fn=self._auto_arm,
             logger=self.app_logger,
+            now_fn=self._server_now,
         )
         self.slot_monitor.start()
+
+        # 场次结束统一上报线程：上午 10:00 / 晚上 21:00 各上报一次
+        threading.Thread(target=self._report_loop, daemon=True).start()
 
         return self.screen
 
@@ -261,18 +268,33 @@ class IMtAssistantApp(App):
         ).start()
 
     def _refresh_time_offset(self):
-        """取服务器时间偏移（NTP 优先，HTTP Date 兜底）；成功返回 True。"""
-        offset, source = time_sync.fetch_offset()
-        if source is None:
+        """取服务器时间偏移并记录毫秒、RTT 与估计误差。"""
+        details = time_sync.fetch_offset_details()
+        if details is None:
             self.app_logger.log(
                 u"时间校准失败（NTP/HTTP-Date 均不可用），按手机时间运行"
             )
             return False
+        offset = details[u"offset"]
+        source = details[u"source"]
         self._time_offset = offset
         self._time_offset_at = time.monotonic()
+        # 启动校准与运行中重校准都立即同步到状态机，避免只更新主程序副本。
+        self.flow.time_offset = offset
+        server_text = format_datetime_ms(datetime.fromtimestamp(
+            details[u"server_epoch"]
+        ))
         self.app_logger.log(
-            u"时间校准：%s，偏移 %+.2f 秒（服务器时间 − 手机时间）"
-            % (source, offset)
+            u"时间校准：%s，服务器 %s，偏移 %+.3f 秒，"
+            u"RTT %.1f ms，估计误差 ±%.1f ms，样本 %d（%s）"
+            % (
+                source, server_text, offset,
+                details[u"rtt"] * 1000.0,
+                details[u"estimated_error"] * 1000.0,
+                details.get(u"samples_used", 1),
+                u"毫秒级" if details.get(u"precision") == u"millisecond"
+                else u"HTTP Date 秒级降级",
+            )
         )
         return True
 
@@ -426,7 +448,7 @@ class IMtAssistantApp(App):
                 return
 
             self.app_logger.log(u"卡密登录成功，功能已解锁")
-            # 登录成功后：补报上一场记录 + 查询卡密信息
+            # 登录成功后：补报已到结束时刻的记录 + 查询卡密信息
             self._report_pending(card, device)
             info_ok, info_msg, info = card_client.card_info(
                 card, device, self.app_logger
@@ -459,55 +481,129 @@ class IMtAssistantApp(App):
 
     # ---------------- 状态上报 / 扣次 ----------------
     def _report_pending(self, card, device):
-        """登录成功后补报本地尚未上报的一场结果（不扣次）"""
+        """登录后只补报已到结束时刻的场次，未到期场继续等待。"""
+        del card, device  # 报文使用各场次持久化的卡密和当前设备码。
         if not self.status_store.has_pending():
             return
-        payload = self.status_store.build_payload(device, card)
-        status = int(self.status_store.snapshot().get(u"status", 0) or 0)
-        self.app_logger.log(u"补报上一场抢购记录：%s" % payload)
+        sent = self._flush_due_reports(u"登录补报")
+        if sent:
+            self.app_logger.log(u"登录补报完成：本次上传 %d 场" % sent)
+        else:
+            self.app_logger.log(
+                u"仍有待报场次：未到各自结束时间，或网络失败等待重试"
+            )
+
+    def _flush_due_reports(self, trigger):
+        """按场次先后上传所有已到期记录；失败则保留下次继续补报。"""
+        sent = 0
+        while True:
+            record = self.status_store.next_pending(
+                self._server_now(), due_only=True
+            )
+            if record is None:
+                break
+            if not self._flush_report(trigger, record=record):
+                break
+            sent += 1
+        return sent
+
+    def _flush_report(self, trigger, record=None):
+        """
+        上传一条独立场次记录——整个 App 唯一的 rush-record 出口。
+
+        record 必须来自待报队列快照；成功后只清这条完整 window_end，
+        不会误清另一场。返回 True 表示网络上报成功。
+        """
+        if record is None:
+            record = self.status_store.next_pending(
+                self._server_now(), due_only=True
+            )
+        if record is None:
+            return False
+        snap = dict(record)
+        window_end = u"%s" % (snap.get(u"window_end") or u"")
+        card = u"%s" % (snap.get(u"card_no") or self.screen.get_card_key())
+        device = self.screen.get_device_code()
+        payload = self.status_store.build_payload(
+            device, card, record=snap
+        )
+        status = int(snap.get(u"status", 0) or 0)
+        self.app_logger.log(
+            u"%s：上报场次（结束 %s）status=%d → %s"
+            % (trigger, window_end or u"未记录", status, payload)
+        )
         ok, msg, _d = card_client.rush_record(
             card, payload, status, self.app_logger
         )
+        if not ok:
+            self.app_logger.log(
+                u"上报失败，保留本地待下次补报：%s" % msg
+            )
+            return False
+        # 每个成功场次独立扣一次；已经扣过的补报不重复扣。
+        if status == 1 and not self.status_store.is_charged(record=snap):
+            ok2, m2, _d2 = card_client.card_decrease(
+                card, device, self.app_logger
+            )
+            if ok2:
+                self.status_store.mark_charged(window_end)
+                self.app_logger.log(u"卡密已扣减一次")
+            else:
+                self.app_logger.log(
+                    u"上报成功但扣次失败（%s），记下待补扣" % m2
+                )
+                self.status_store.set_pending_charge(card)
+        self.status_store.clear(window_end)
+        self.app_logger.log(
+            u"场次（结束 %s）已上报，本地对应待报已清空"
+            % (window_end or u"未记录")
+        )
+        return True
+
+    def _retry_pending_charge(self):
+        """上报成功但扣次失败时，下次补一次扣次（不重复上报）。"""
+        card = self.status_store.pending_charge()
+        if not card:
+            return
+        device = self.screen.get_device_code()
+        ok, msg, _d = card_client.card_decrease(card, device, self.app_logger)
         if ok:
-            self.status_store.clear()
-            self.app_logger.log(u"上一场记录已补报，本地待报已清空")
+            self.status_store.clear_pending_charge()
+            self.app_logger.log(u"补扣次数成功")
         else:
-            self.app_logger.log(u"补报失败，保留待下次登录：%s" % msg)
+            self.app_logger.log(u"补扣次数仍失败：%s" % msg)
 
     def _on_popup_success(self):
         """
-        识别到订单/支付页（抢购成功，flow_core 只上报不点击）：
-        1) 本地状态置 1；
-        2) rush-record(status=1) 上报；
-        3) decrease 扣一次（成功才扣）；
-        4) 上报与扣次成功后清空本地待报。
+        识别到订单/支付页（抢购成功）：**只记本地 status=1，不发网络**。
+
+        v1.8.5 起改成「场次结束统一上报」：上午场 10:00、晚上场 21:00
+        由 _report_loop 触发一次 _flush_report，避免一场里反复上传。
         """
         self.status_store.mark_success()
         card, device = self._card_and_device()
         payload = self.status_store.build_payload(device, card)
         self.app_logger.log(u"订单/支付页出现，抢购成功：%s" % payload)
+        self.app_logger.log(
+            u"已记下结果，等本场结束（%s）统一上报"
+            % (self.status_store.window_end() or u"10:00 / 21:00")
+        )
 
-        def work():
-            """后台任务（网络请求/校准/查询）。"""
-            ok1, m1, _ = card_client.rush_record(
-                card, payload, 1, self.app_logger
-            )
-            if not ok1:
-                self.app_logger.log(
-                    u"成功记录上报失败：%s（保留待补报）" % m1
-                )
-                return
-            self.app_logger.log(u"成功记录已上报，调用扣减次数")
-            ok2, m2, _ = card_client.card_decrease(
-                card, device, self.app_logger
-            )
-            if ok2:
-                self.status_store.clear()
-                self.app_logger.log(u"卡密已扣减一次，本地待报已清空")
-            else:
-                self.app_logger.log(u"扣减次数失败：%s" % m2)
+    def _report_loop(self):
+        """
+        场次结束统一上报线程。
 
-        threading.Thread(target=work, daemon=True).start()
+        不用 Clock：切到 i茅台 后 Kivy 主循环会被系统暂停，普通线程不受影响。
+        每 5 秒按完整日期＋结束时刻检查，逾期场按先后顺序补报，未到期不上传。
+        """
+        while True:
+            try:
+                if self.status_store.has_pending():
+                    self._flush_due_reports(u"场次结束")
+                self._retry_pending_charge()
+            except Exception as exc:
+                self.app_logger.log(u"上报线程异常：%s" % exc)
+            time.sleep(5.0)
 
     # ---------------- 定时武装（先校验卡密）----------------
     def _arm_flow(self, target, scheduled_text, immediate_launch=False):
@@ -528,13 +624,15 @@ class IMtAssistantApp(App):
             self._refresh_time_offset()
         if immediate_launch:
             self.flow.reset(
-                target, launch_target=datetime.now(),
+                target, launch_target=self._server_now(),
                 time_offset=self._time_offset,
             )
         else:
             # launch_target 自动 = target - MANUAL_LAUNCH_LEAD_SECONDS
             self.flow.reset(target, time_offset=self._time_offset)
-        self.status_store.mark_start(scheduled_text, card)
+        self.status_store.mark_start(
+            scheduled_text, card, session_end_text(target)
+        )
         self.flow.on_popup_success = self._on_popup_success
         # 注入时间重校准：状态机每次读到「xx:xx投放 / 补货中~xx:xx投放」，
         # 会在等待期再打一次 UDP 确认本机时间（离整点太近时自己会跳过）。
@@ -574,15 +672,15 @@ class IMtAssistantApp(App):
 
     def _arm_schedule(self, target):
         """手动定时武装（卡密校验通过后，工作线程调用）"""
-        self._arm_flow(target, target.strftime(u"%H:%M:%S"))
+        self._arm_flow(target, format_time_ms(target))
 
     def _on_set_time_pressed(self, instance):
         """
         自动设置时间：取当前时间（毫秒级），计算下一个两分钟整点填入，
         不再手动填写时间。例：14:04:05 → 14:06:00。
         """
-        target = next_two_minute_mark(datetime.now())
-        text = target.strftime(u"%H:%M:%S")
+        target = next_two_minute_mark(self._server_now())
+        text = format_time_ms(target)
         self.screen.set_time_text(text)
         self.screen.set_status(
             u"已自动设置时间 %s（下一个两分钟整点），"
@@ -634,15 +732,16 @@ class IMtAssistantApp(App):
 
         self.probe = FlipProbe(
             self.bridge, self.app_logger, target, profile=profile,
+            now_fn=self._server_now,
         )
         self.probe.start()
         self.screen.set_probe_running(True)
         self.screen.set_status(
             u"诊断进行中：%s 前 20 秒开始取样，结果写入日志目录"
-            % target.strftime(u"%H:%M:%S")
+            % format_time_ms(target)
         )
         self.app_logger.log(
-            u"按钮翻转诊断启动，目标 %s" % target.strftime(u"%H:%M:%S")
+            u"按钮翻转诊断启动，目标 %s" % format_time_ms(target)
         )
 
     def _on_schedule_pressed(self, instance):
@@ -708,10 +807,11 @@ class IMtAssistantApp(App):
         if self.flow_worker is not None:
             self.flow_worker.stop()
             self.flow_worker = None
+        self.flow.stop_screen_sampler()
 
         self._ensure_profile(
             lambda: self._arm_flow(
-                target, target.strftime(u"%H:%M:00"),
+                target, format_time_ms(target),
                 immediate_launch=True,
             )
         )
@@ -724,6 +824,7 @@ class IMtAssistantApp(App):
         if self.flow_worker is not None:
             self.flow_worker.stop()
             self.flow_worker = None
+        self.flow.stop_screen_sampler()
         self._ui(lambda: self.screen.set_status(
             u"节点对不上，自动重新校准中…"))
         self.app_logger.log(u"运行时节点对不上，开始自动重新校准")
@@ -754,12 +855,12 @@ class IMtAssistantApp(App):
             # 旧目标可能早已过去（例如 08:54 的流程在 09:09 才重校）；
             # 用"下一个场次"重新武装，避免用过期目标空转。
             target = self.flow.session_target or self.flow.first_target
-            now = datetime.now()
+            now = self._server_now()
             if target is None or target <= now:
                 target = next_slot(now)
                 self.app_logger.log(
                     u"原目标已过，改为下一场次 %s 重新武装"
-                    % target.strftime(u"%H:%M:%S")
+                    % format_time_ms(target)
                 )
             self._arm_schedule(target)
 
@@ -782,6 +883,7 @@ class IMtAssistantApp(App):
         if self.flow_worker is not None:
             self.flow_worker.stop()
             self.flow_worker = None
+        self.flow.stop_screen_sampler()
         if self.risk_guardian is not None:
             self.risk_guardian.stop()
             self.risk_guardian = None
@@ -827,12 +929,12 @@ class IMtAssistantApp(App):
         if self.flow_worker is None:
             return
 
-        now_dt = datetime.now()
+        now_dt = self._server_now()
         target_dt = self.flow.display_target
         if target_dt is not None:
             remaining = (target_dt - now_dt).total_seconds()
             self.screen.set_countdown(
-                u"倒计时：%s" % format_remaining(remaining)
+                u"倒计时：%s" % format_remaining_ms(remaining)
             )
         self.screen.set_status(self.flow.status)
 

@@ -143,8 +143,9 @@ class AutoReenterTest(unittest.TestCase):
         self.flow.update(0.2, self.now)
         self.assertEqual(self.flow.state, WAIT_TIME)
         self.assertTrue(self.flow._preheated)
-        # 切年份往返 = 两次年份点击，不再退列表
-        self.assertEqual(self.bridge.year_clicks, 2)
+        # 只切到邻格年份并留在那里（不切回），到点才点回来
+        self.assertEqual(self.bridge.year_clicks, 1)
+        self.assertTrue(self.flow._left_target_year)
         self.assertEqual(self.bridge.back_count, 0)
         # 再等一拍：不重复预热
         before = self.bridge.year_clicks

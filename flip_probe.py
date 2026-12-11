@@ -35,6 +35,7 @@ from config import (
     JINGDIAN_TAB_REGION_PX,
 )
 from flow_core import FlowCore
+from scheduler import format_time_ms
 
 
 def _redness(rgb):
@@ -49,7 +50,8 @@ class FlipProbe(threading.Thread):
     """把 App 导航到详情页，测量按钮在整点前后是否原地翻转。"""
 
     def __init__(self, bridge, logger, target, profile=None,
-                 lead=None, tail=None, sample_gap=None, nav_pause=1.2):
+                 lead=None, tail=None, sample_gap=None, nav_pause=1.2,
+                 now_fn=None):
         """初始化 FlipProbe 实例。"""
         super(FlipProbe, self).__init__(daemon=True)
         self.bridge = bridge
@@ -63,6 +65,7 @@ class FlipProbe(threading.Thread):
         )
         # 导航时每次点击后的等待；单测里调小，真机上 1.2 秒比较稳
         self.nav_pause = float(nav_pause)
+        self.now_fn = now_fn or datetime.now
         self._stop = threading.Event()
         self.flow = FlowCore(bridge, logger)
         self.flow.profile = profile
@@ -93,7 +96,7 @@ class FlipProbe(threading.Thread):
             if time.monotonic() - started > timeout:
                 self._log(u"探针：导航超时，放弃")
                 return False
-            now = datetime.now()
+            now = self.now_fn()
             # 开屏广告 / 首页弹窗 / 权限弹窗
             if self.flow._dismiss_overlay(now):
                 time.sleep(min(self.nav_pause, 0.5))
@@ -164,13 +167,13 @@ class FlipProbe(threading.Thread):
 
         self._log(
             u"探针开始：目标 %s，提前 %.0f 秒采样，整点后再采 %.0f 秒"
-            % (self.target.strftime(u"%H:%M:%S"), self.lead, self.tail)
+            % (format_time_ms(self.target), self.lead, self.tail)
         )
 
         # 不要一上来就停在详情页：页面会被 App 自己刷新，也容易吃风控。
         # 目标时刻前「提前量 + 30 秒」再开始导航。
         nav_at = self.target - timedelta(seconds=self.lead + 30.0)
-        while not self._stop.is_set() and datetime.now() < nav_at:
+        while not self._stop.is_set() and self.now_fn() < nav_at:
             time.sleep(1.0)
 
         if not self._navigate_to_detail():
@@ -191,10 +194,9 @@ class FlipProbe(threading.Thread):
         sample_to = self.target + timedelta(seconds=self.tail)
         self._log(
             u"探针：等待采样窗口 %s ~ %s"
-            % (sample_from.strftime(u"%H:%M:%S"),
-               sample_to.strftime(u"%H:%M:%S"))
+            % (format_time_ms(sample_from), format_time_ms(sample_to))
         )
-        while not self._stop.is_set() and datetime.now() < sample_from:
+        while not self._stop.is_set() and self.now_fn() < sample_from:
             time.sleep(0.3)
 
         rows = [u"time,elapsed,r,g,b,redness,is_buy"]
@@ -202,8 +204,8 @@ class FlipProbe(threading.Thread):
         first_buy = None
         flip_at = None
 
-        while not self._stop.is_set() and datetime.now() < sample_to:
-            stamp = datetime.now()
+        while not self._stop.is_set() and self.now_fn() < sample_to:
+            stamp = self.now_fn()
             rgb = self._sample(region)
             if rgb is not None:
                 redness = _redness(rgb)
@@ -248,7 +250,7 @@ class FlipProbe(threading.Thread):
         after_text = self._button_text()
         path = self._resolve_path()
         summary = []
-        summary.append(u"目标时刻：%s" % self.target.strftime(u"%H:%M:%S"))
+        summary.append(u"目标时刻：%s" % format_time_ms(self.target))
         summary.append(u"采样点数：%d" % (len(rows) - 1))
         summary.append(u"开始前按钮：%s" % (before_text or u"(未识别)"))
         summary.append(u"结束后按钮：%s" % (after_text or u"(未识别)"))
@@ -298,6 +300,6 @@ class FlipProbe(threading.Thread):
         except Exception:
             import os
             folder = os.getcwd()
-        stamp = datetime.now().strftime(u"%Y%m%d_%H%M%S")
+        stamp = self.now_fn().strftime(u"%Y%m%d_%H%M%S")
         import os
         return os.path.join(folder, u"flip_probe_%s.csv" % stamp)

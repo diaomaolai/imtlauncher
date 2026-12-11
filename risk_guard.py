@@ -131,8 +131,16 @@ class RiskGuardian(threading.Thread):
             return False
         # 冷启动约 13 秒：先让它把开屏/广告走完，再切回 NAV
         self._stop.wait(3.0)
+        if self._stop.is_set() or self.flow.is_done:
+            return False
         try:
-            self.flow.force_restart_to_nav(reason)
+            # 新 FlowCore：守护线程只投递命令，由 update() 串行修改状态；
+            # 旧 Flow/测试桩没有 request 接口时保留同步兼容路径。
+            request = getattr(self.flow, "request_restart_to_nav", None)
+            if callable(request):
+                request(reason)
+            else:
+                self.flow.force_restart_to_nav(reason)
         except Exception as exc:
             self._log(u"风控重拉后切换状态失败：%s" % exc)
             return False

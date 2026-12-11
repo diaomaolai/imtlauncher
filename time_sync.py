@@ -30,16 +30,58 @@ MAX_ABS_OFFSET = 120.0  # 偏移超过 ±120 秒视为不可信（手机时间�
 NTP_SAMPLES = 3
 
 
-def parse_ntp_response(data):
+def _ntp_timestamp(unix_seconds):
+    """把 Unix 时间编码为 NTP 的 64 位秒＋小数时间戳。"""
+    whole = int(unix_seconds)
+    fraction = int((unix_seconds - whole) * float(2 ** 32)) & 0xFFFFFFFF
+    return struct.pack(u"!II", whole + NTP_EPOCH, fraction)
+
+
+def parse_ntp_response(data, expected_origin=None):
     """
-    解析 NTP 48 字节应答，返回 (transmit_unix_seconds, fraction)。
-    纯函数，方便单测。
+    解析 NTP 48 字节应答，返回服务器发射时刻的 Unix 秒。
+    expected_origin 为本次请求的 64 位发送时间戳；传入后校验响应的
+    Origin Timestamp，防止把旧包或其它请求的响应用于时间校准。
     """
     if len(data) < 48:
         raise ValueError(u"NTP 应答不足 48 字节")
+    mode = data[0] & 0x07
+    if mode not in (4, 5):
+        raise ValueError(u"NTP 应答模式无效：%d" % mode)
+    if expected_origin is not None and data[24:32] != expected_origin:
+        raise ValueError(u"NTP Origin Timestamp 与本次请求不匹配")
     tx = struct.unpack(u"!I", data[40:44])[0]
     frac = struct.unpack(u"!I", data[44:48])[0]
     return tx - NTP_EPOCH + frac / float(2 ** 32)
+
+
+def ntp_sample_details(host=NTP_HOST, port=NTP_PORT, timeout=1.0):
+    """单次 NTP 采样，返回毫秒日志所需的时间、RTT 与估计误差。"""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(timeout)
+        sent_wall = time.time()
+        sent_at = time.monotonic()
+        origin = _ntp_timestamp(sent_wall)
+        # LI=0 VN=3 Mode=3；Transmit Timestamp 写入客户端发送时刻。
+        packet = b"\x1b" + 47 * b"\x00"
+        packet = packet[:40] + origin
+        sock.sendto(packet, (host, port))
+        data, _addr = sock.recvfrom(1024)
+        got_at = time.monotonic()
+        got_wall = time.time()
+    server_tx = parse_ntp_response(data, expected_origin=origin)
+    rtt = got_at - sent_at
+    local_mid = (sent_wall + got_wall) / 2.0
+    server_now = server_tx + rtt / 2.0
+    return {
+        u"offset": server_now - local_mid,
+        u"rtt": rtt,
+        u"server_epoch": server_now,
+        u"client_send_epoch": sent_wall,
+        u"client_receive_epoch": got_wall,
+        u"estimated_error": rtt / 2.0,
+        u"precision": u"millisecond",
+    }
 
 
 def ntp_sample(host=NTP_HOST, port=NTP_PORT, timeout=1.0):
@@ -49,18 +91,8 @@ def ntp_sample(host=NTP_HOST, port=NTP_PORT, timeout=1.0):
     偏移 = 服务器发射时刻 + 半个 RTT − 本机时间；RTT 同时返回，
     供上层挑「路径最短」的那次结果。
     """
-    packet = b"\x1b" + 47 * b"\x00"  # LI=0 VN=3 Mode=3（客户端）
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.settimeout(timeout)
-        sent_at = time.monotonic()
-        sock.sendto(packet, (host, port))
-        data, _addr = sock.recvfrom(1024)
-        got_at = time.monotonic()
-    server_epoch = parse_ntp_response(data)
-    rtt = got_at - sent_at
-    # 服务器发射时刻 + 半程往返 ≈ 当前服务器时间
-    server_now = server_epoch + rtt / 2.0
-    return (server_now - time.time(), rtt)
+    details = ntp_sample_details(host, port, timeout)
+    return details[u"offset"], details[u"rtt"]
 
 
 def ntp_offset(host=NTP_HOST, port=NTP_PORT, timeout=1.0):
@@ -86,6 +118,28 @@ def ntp_offset(host=NTP_HOST, port=NTP_PORT, timeout=1.0):
     return best[0]
 
 
+def ntp_offset_details(host=NTP_HOST, port=NTP_PORT, timeout=1.0):
+    """连采 NTP，返回最小 RTT 样本及其毫秒级校准元数据。"""
+    best = None
+    last_error = None
+    samples_used = 0
+    for _ in range(max(1, NTP_SAMPLES)):
+        try:
+            details = ntp_sample_details(host, port, timeout)
+            samples_used += 1
+        except Exception as exc:
+            last_error = exc
+            continue
+        if best is None or details[u"rtt"] < best[u"rtt"]:
+            best = details
+    if best is None:
+        raise last_error if last_error is not None else OSError(
+            u"NTP 无可用样本"
+        )
+    best[u"samples_used"] = samples_used
+    return best
+
+
 def parse_http_date(header_value):
     """解析 HTTP Date 头（RFC 1123）为 Unix 时间戳。纯函数。"""
     if not header_value:
@@ -93,19 +147,53 @@ def parse_http_date(header_value):
     return parsedate_to_datetime(header_value).timestamp()
 
 
-def http_date_offset(url=HTTP_DATE_URL, timeout=2.0):
-    """
-    读 HTTPS 响应 Date 头算偏移。以「请求发出/收到中间时刻」为本地
-    时间基准，抵消网络单程误差（秒级精度）。
-    """
+def http_date_offset_details(url=HTTP_DATE_URL, timeout=2.0):
+    """HTTP Date 降级采样；明确标记秒级精度及误差下界。"""
     before = time.time()
+    started = time.monotonic()
     request = urllib.request.Request(url, headers={u"User-Agent": u"Mozilla/5.0"})
     with urllib.request.urlopen(request, timeout=timeout) as resp:
         header = resp.headers.get(u"Date")
         after = time.time()
+        got_at = time.monotonic()
     server_epoch = parse_http_date(header)
+    rtt = got_at - started
     local_mid = (before + after) / 2.0
-    return server_epoch - local_mid
+    return {
+        u"offset": server_epoch - local_mid,
+        u"rtt": rtt,
+        u"server_epoch": server_epoch + rtt / 2.0,
+        u"client_send_epoch": before,
+        u"client_receive_epoch": after,
+        # Date 头没有小数秒，除网络不对称外还含最高约 0.5 秒量化误差。
+        u"estimated_error": 0.5 + rtt / 2.0,
+        u"precision": u"second",
+        u"samples_used": 1,
+    }
+
+
+def http_date_offset(url=HTTP_DATE_URL, timeout=2.0):
+    """读 HTTPS Date 头算偏移（秒级降级，兼容原调用方）。"""
+    return http_date_offset_details(url, timeout)[u"offset"]
+
+
+def fetch_offset_details():
+    """优先 NTP、HTTP Date 兜底；成功返回校准元数据，失败返回 None。"""
+    try:
+        details = ntp_offset_details()
+        if abs(details[u"offset"]) <= MAX_ABS_OFFSET:
+            details[u"source"] = u"NTP"
+            return details
+    except Exception:
+        pass
+    try:
+        details = http_date_offset_details()
+        if abs(details[u"offset"]) <= MAX_ABS_OFFSET:
+            details[u"source"] = u"HTTP-Date"
+            return details
+    except Exception:
+        pass
+    return None
 
 
 def fetch_offset():

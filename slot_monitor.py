@@ -47,12 +47,13 @@ def _slot_target(hhmm, now):
 class SlotMonitor(threading.Thread):
     """场次监控守护线程，每 0.5 秒检查一次"""
 
-    def __init__(self, is_running_fn, autostart_fn, logger=None):
-        """初始化 SlotMonitor 实例。"""
+    def __init__(self, is_running_fn, autostart_fn, logger=None, now_fn=None):
+        """初始化 SlotMonitor 实例；now_fn 默认手机时间，主程序注入服务器时间。"""
         super(SlotMonitor, self).__init__(daemon=True)
         self.is_running_fn = is_running_fn
         self.autostart_fn = autostart_fn
         self.logger = logger
+        self.now_fn = now_fn or datetime.now
         self._fired = set()
         self._stop_event = threading.Event()
         # 运行期开关：卡密授权登录成功后才置 True；未登录时空转
@@ -136,7 +137,7 @@ class SlotMonitor(threading.Thread):
         """线程/流程主循环。"""
         while not self._stop_event.is_set():
             try:
-                self.check_once(datetime.now())
+                self.check_once(self.now_fn())
             except Exception as exc:
                 self._log(u"场次监控异常：%s" % exc)
             self._stop_event.wait(0.5)

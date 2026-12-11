@@ -138,6 +138,8 @@ from config import (
 )
 
 from android_launcher import MOUTAI_PACKAGE
+from scheduler import format_datetime_ms, format_time_ms
+from screen_sampler import ScreenSampler
 from year_select import detect_with_bridge
 
 # 状态
@@ -147,6 +149,7 @@ ENTER_PRODUCT = u"ENTER"      # 列表查找商品并点击进入
 WAIT_DETAIL = u"DETAIL"       # 已点商品，等详情页渲染（「数量」出现）
 SELECT_YEAR = u"YEAR"         # 详情页先识别并点击年份（规格）
 SELECT_QTY = u"QTY"           # 再把数量改为目标瓶数（6）
+REFRESH_YEAR = u"YREFRESH"    # 非阻塞切年份刷新子状态机
 READ_DETAIL = u"READ"         # 数量确认后识别抢购按钮
 RAPID_BUY = u"RAPID"          # 立即抢购后按 0.00~0.09 秒间隔连点
 WAIT_VERIFY = u"VERIFY"       # 安全组件验证弹窗：只等待，不点击
@@ -254,10 +257,27 @@ class FlowCore(object):
         self._buy_confirm_count = 0
         # 切到邻格年份失败时置真：等待期间继续重试，绝不退回上一层
         self._pending_switch = False
+        # 是否已停在邻格年份上（等待期占位）；点回目标年份后置回 False
+        self._left_target_year = False
         # 「3 秒无进展」连续切年份刷新的次数（超过上限结束本场）
         self._stuck_switches = 0
         # 当前状态已持续秒数（3 秒无进展触发本地恢复）
         self._state_elapsed = 0.0
+        # 真机单线程节点采样：只发布识别快照，点击仍由本状态机串行执行
+        self._screen_sampler = None
+        self._sampler_lock = threading.Lock()
+        # 非阻塞切年份刷新：阶段、剩余等待、重试次数和失败返回状态
+        self._refresh_phase = None
+        self._refresh_wait_left = 0.0
+        self._refresh_attempt = 0
+        self._refresh_other = None
+        self._refresh_target = None
+        self._refresh_reason = u""
+        self._refresh_origin = READ_DETAIL
+        self._refresh_finish_soldout = False
+        # 风控线程只投递恢复命令，业务状态统一由 update() 所在线程修改
+        self._risk_request_lock = threading.Lock()
+        self._risk_restart_request = None
 
     # ---------------- 日志 ----------------
     def _log(self, message):
@@ -655,6 +675,65 @@ class FlowCore(object):
             )
         return False
 
+    # ---------------- 独立节点采样 ----------------
+    def _start_screen_sampler(self):
+        """仅真机启动单线程采样；旧测试桩继续走直接桥接回退。"""
+        if not getattr(self.bridge, "is_android", False):
+            return False
+        with self._sampler_lock:
+            if self._screen_sampler is not None \
+                    and self._screen_sampler.is_alive:
+                return False
+            sampler = ScreenSampler(self.bridge, logger=self.logger)
+            self._screen_sampler = sampler
+            sampler.start()
+            return True
+
+    def stop_screen_sampler(self):
+        """取消、重武装和结束时停止旧采样器；可安全重复调用。"""
+        with self._sampler_lock:
+            sampler = self._screen_sampler
+            self._screen_sampler = None
+        if sampler is not None:
+            sampler.stop()
+
+    def _sync_screen_sampler(self, now):
+        """活跃页面采样；IDLE、结束和整点前长等待不空转 dump。"""
+        waiting_far = (
+            self.state == WAIT_TIME
+            and self.session_target is not None
+            and now < self.session_target - timedelta(seconds=1.0)
+        )
+        if self.state in (IDLE, DONE) or waiting_far:
+            self.stop_screen_sampler()
+        else:
+            self._start_screen_sampler()
+
+    def _latest_screen_snapshot(self, max_age=0.20, after_sequence=None,
+                                started_after=None):
+        """读取新鲜快照，可按序号和 dump 开始时刻排除点击前数据。"""
+        sampler = self._screen_sampler
+        if sampler is None:
+            return None
+        snapshot = sampler.latest(max_age=max_age)
+        if snapshot is None:
+            return None
+        if after_sequence is not None \
+                and snapshot.sequence <= after_sequence:
+            return None
+        if started_after is not None \
+                and snapshot.started_at <= started_after:
+            return None
+        return snapshot
+
+    def _latest_sample_sequence(self):
+        """点击前记录采样水位；无快照时返回 None。"""
+        sampler = self._screen_sampler
+        if sampler is None:
+            return None
+        snapshot = sampler.latest(max_age=None)
+        return snapshot.sequence if snapshot is not None else None
+
     # ---------------- 生命周期 ----------------
     def reset(self, first_target, launch_target=None, time_offset=0.0):
         """武装流程。
@@ -665,6 +744,9 @@ class FlowCore(object):
         自启动可显式传入立即拉起的时刻；
         time_offset：服务器时间偏移（秒），见 server_now()。
         """
+        self.stop_screen_sampler()
+        with self._risk_request_lock:
+            self._risk_restart_request = None
         self.time_offset = float(time_offset or 0.0)
         self.first_target = first_target
         if launch_target is None:
@@ -731,14 +813,19 @@ class FlowCore(object):
         self._buy_confirm_count = 0
         # 新一场：切年份重试标记
         self._pending_switch = False
+        self._left_target_year = False
         # 新一场：无进展计数清零
         self._stuck_switches = 0
         self._state_elapsed = 0.0
+        self._refresh_phase = None
+        self._refresh_wait_left = 0.0
+        self._refresh_attempt = 0
+        self._refresh_finish_soldout = False
         self._log(
             u"已设置定时，开售时刻 %s，计划拉起时刻 %s"
             % (
-                first_target.strftime(u"%Y-%m-%d %H:%M:%S"),
-                launch_target.strftime(u"%H:%M:%S"),
+                format_datetime_ms(first_target),
+                format_time_ms(launch_target),
             )
         )
         if self.time_offset:
@@ -758,6 +845,7 @@ class FlowCore(object):
 
     def _finish(self, success, message):
         """结束流程（成功/售罄/异常统一入口）。"""
+        self.stop_screen_sampler()
         self.success = success
         self.state = DONE
         # 复盘用：本场被并发提示挡了多少次
@@ -769,9 +857,25 @@ class FlowCore(object):
         self._log(u"流程结束：%s" % message)
 
     # ---------------- 风控自愈 ----------------
+    def request_restart_to_nav(self, reason=u"i茅台 被风控杀掉后重拉"):
+        """风控线程只排队恢复请求；重复请求合并，由主循环单写者消费。"""
+        with self._risk_request_lock:
+            if self._risk_restart_request is not None:
+                return False
+            self._risk_restart_request = reason
+            return True
+
+    def _take_restart_request(self):
+        """原子取出一条风控恢复请求，无请求时返回 None。"""
+        with self._risk_request_lock:
+            reason = self._risk_restart_request
+            self._risk_restart_request = None
+            return reason
+
     def force_restart_to_nav(self, reason=u"i茅台 被风控杀掉后重拉"):
         """
-        外部（守护线程）通知：i茅台 进程被杀、且已重新拉起，强制回到 NAV。
+        立即应用风控重拉后的 NAV 复位；生产守护线程经 request 排队后主循环
+        调用，本公开入口保留给既有同步调用与测试。
 
         为什么必须强制：被杀后页面状态完全不可知。沿用原来的 READ/RAPID
         会在首页上空等到「3 秒无进展」再慢慢退回来，白丢 6~10 秒；
@@ -798,6 +902,10 @@ class FlowCore(object):
         self._nav_click_at = None
         self._overlay_attempts = 0
         self._overlay_next_at = None
+        self._refresh_phase = None
+        self._refresh_wait_left = 0.0
+        self._refresh_attempt = 0
+        self._refresh_finish_soldout = False
         self._goto(NAVIGATE_IGOU, u"风控重拉，重新走 i购→经典→商品…")
 
     def click_delay(self):
@@ -824,6 +932,10 @@ class FlowCore(object):
            → 最后兜底：重新校准。
         三层互不重置对方的计数，跳时（dt>2s）只清零停滞计数。
         """
+        restart_reason = self._take_restart_request()
+        if restart_reason is not None:
+            self.force_restart_to_nav(restart_reason)
+        self._sync_screen_sampler(now)
         self._state_elapsed += dt
         # 手机桌面/其他 APP（如误触 Home、切到微信）→ 先把 i茅台 拉回前台。
         # 用前台包名判断，比在桌面图标里找 i购/经典 可靠；
@@ -834,7 +946,7 @@ class FlowCore(object):
         # 就正常走，认不出再靠 3 秒本地恢复。
         if self.state in (
             NAVIGATE_IGOU, ENTER_PRODUCT, WAIT_DETAIL,
-            SELECT_YEAR, SELECT_QTY, READ_DETAIL, RAPID_BUY,
+            SELECT_YEAR, SELECT_QTY, REFRESH_YEAR, READ_DETAIL, RAPID_BUY,
         ) or (self.state == WAIT_TIME and now >= self.session_target):
             self._ensure_moutai(now)
 
@@ -850,6 +962,8 @@ class FlowCore(object):
             self._update_select_year(dt, now)
         elif self.state == SELECT_QTY:
             self._update_select_qty(dt, now)
+        elif self.state == REFRESH_YEAR:
+            self._update_refresh_year(dt, now)
         elif self.state == READ_DETAIL:
             self._update_read_detail(dt, now)
         elif self.state == RAPID_BUY:
@@ -1103,6 +1217,21 @@ class FlowCore(object):
         self.time_offset = new_offset
         return True
 
+    def _button_time_target(self, hhmm, now):
+        """把按钮 HH:MM 落到今天；同场次保留用户设定的秒与毫秒。"""
+        hour, minute = (int(v) for v in hhmm.split(u":"))
+        target = now.replace(
+            hour=hour, minute=minute, second=0, microsecond=0
+        )
+        reference = self.first_target
+        if reference is not None \
+                and (reference.hour, reference.minute) == (hour, minute):
+            target = target.replace(
+                second=reference.second,
+                microsecond=reference.microsecond,
+            )
+        return target
+
     def _handle_sale_time(self, hhmm, now):
         """
         读到按钮区开售时间后的统一处理（READ 和 YEAR 预检共用）：
@@ -1114,21 +1243,16 @@ class FlowCore(object):
         返回 True 表示已处理（调用方直接 return）。
         """
         try:
-            hour, minute = (int(v) for v in hhmm.split(u":"))
-        except ValueError:
+            target = self._button_time_target(hhmm, now)
+        except (TypeError, ValueError):
             return False
         # 读到有效时间 = 真实进展，清零「无进展」计数
         self._stuck_switches = 0
-        target = now.replace(
-            hour=hour, minute=minute, second=0, microsecond=0
-        )
         # 读到投放时间：先打一次 UDP 校准本机时间（整点判定靠它），
         # 校准后按新偏移重算 now/target，避免继续用旧偏移差几百毫秒。
         if self._maybe_resync_time(target, now):
             now = self.server_now()
-            target = now.replace(
-                hour=hour, minute=minute, second=0, microsecond=0
-            )
+            target = self._button_time_target(hhmm, now)
         # 顺手确认「页面默认选中哪一年」：此刻人就在详情页，且距开售还有
         # 20 秒以上，一次截图不占关键路径。每场会话最多做一次；取不到就
         # 沿用档案/兜底常量，绝不影响本场流程。
@@ -1172,14 +1296,14 @@ class FlowCore(object):
             self._log(
                 u"读取到开售时间 %s（未来），切到别的年份，等待整点" % hhmm
             )
-        if not self._switch_year():
+        if not self._leave_target_year():
             self._pending_switch = True
-            self._log(u"切年份失败：留在详情页，等待期间继续重试")
+            self._log(u"切到邻格年份失败：留在详情页，等待期间继续重试")
         self.session_target = target
         self.display_target = target
         self._goto(
             WAIT_TIME,
-            u"等待开售 %s" % target.strftime(u"%m-%d %H:%M"),
+            u"等待开售 %s" % format_datetime_ms(target),
         )
         return True
 
@@ -1213,6 +1337,9 @@ class FlowCore(object):
         列表页必须认到完整商品名：只认「飞天」+「%vol」会把 i购
         「全部」视图里的「鼓乐飞天」也当成目标商品。
         """
+        snapshot = self._latest_screen_snapshot()
+        if snapshot is not None:
+            return snapshot.recognition.page
         if self._detail_visible():
             return u"detail"
         has_jd = self._text_in_profile_region(
@@ -1258,7 +1385,7 @@ class FlowCore(object):
         """后台静默等待；到计划拉起时刻才拉起 i茅台并进入页面接入。"""
         if now < self.launch_target:
             self.status = u"等待拉起时刻 %s…" \
-                % self.launch_target.strftime(u"%H:%M:%S")
+                % format_time_ms(self.launch_target)
             return
         # 到点：保证 i茅台 在前台（幂等，已在前台无副作用）
         self._log(u"到达拉起时刻，自行启动 i茅台，识别当前页面")
@@ -1534,6 +1661,7 @@ class FlowCore(object):
                 else:
                     time.sleep(YEAR_SWITCH_SETTLE_SECONDS)
                     if self._detail_visible():
+                        self._left_target_year = False
                         self._log(
                             u"切年份刷新完成：%s → %s → %s"
                             % (target, other, target)
@@ -1545,20 +1673,145 @@ class FlowCore(object):
             time.sleep(YEAR_SWITCH_SETTLE_SECONDS)
         return False
 
+    def _leave_target_year(self, retries=2):
+        """
+        切到邻格年份并【留在那里】——等待期的占位状态。
+
+        与 `_switch_year` 的区别：
+          - `_switch_year`   切走再切回，用于「立刻刷新一次」；
+          - `_leave_target_year` 只切走，停在邻格上。
+        这样到点再点回目标年份才是一次真正的 SKU 切换（=刷新按钮）。
+        如果等待期就切回来了，到点再点目标年份是空点，按钮不会刷新。
+        """
+        target = self.year_target or YEAR_TARGET_TEXT
+        other = self._other_year(target)
+        if other is None:
+            self._log(u"取不到邻格年份，等待期仍停在 %s" % target)
+            return False
+        for attempt in range(max(1, int(retries))):
+            if self._click_year_cell(other):
+                time.sleep(YEAR_SWITCH_SETTLE_SECONDS)
+                self._left_target_year = True
+                self._log(
+                    u"已切到邻格年份 %s，等待整点点回 %s" % (other, target)
+                )
+                return True
+            self._log(
+                u"切到邻格年份 %s 失败（第 %d 次）" % (other, attempt + 1)
+            )
+            time.sleep(YEAR_SWITCH_SETTLE_SECONDS)
+        return False
+
     def _refresh_detail_in_place(self, reason):
         """
-        刷新详情页（售罄复核 / 连点重进共用）：页内切年份往返。
+        启动非阻塞页内刷新；返回 True 只表示子状态机已成功启动。
 
-        成功：回 SELECT_QTY（切 SKU 可能把数量重置成 2，必须重新确认）
-        再进 READ。
-        失败：**不返回上一层**，留在详情页并返回 False，由调用方决定
-        是结束本场还是继续重试。
+        邻格→目标年份的点击、SKU 等待和详情确认由 ``REFRESH_YEAR`` 分拍
+        完成。成功统一回 SELECT_QTY 复核数量；失败按来源状态返回，售罄
+        复核无法完成时沿用原业务口径结束本场。
         """
-        if self._switch_year():
-            self._goto(SELECT_QTY, u"%s（切年份刷新）…" % reason)
+        if self.state == REFRESH_YEAR:
             return True
+        target = self.year_target or YEAR_TARGET_TEXT
+        other = self._other_year(target)
+        if other is None:
+            self._log(u"%s：切年份刷新失败，取不到另一个年份" % reason)
+            return False
+        self._refresh_origin = self.state
+        self._refresh_finish_soldout = (
+            reason == u"售罄复核" and self._soldout_pending
+        )
+        self._refresh_reason = reason
+        self._refresh_target = target
+        self._refresh_other = other
+        self._refresh_attempt = 1
+        self._refresh_phase = u"other"
+        self._refresh_wait_left = 0.0
+        self._goto(REFRESH_YEAR, u"%s：准备切到 %s…" % (reason, other))
+        return True
+
+    def _refresh_retry_or_fail(self, detail):
+        """当前往返失败：按原逻辑最多两次，间隔由状态机计时。"""
+        self._log(
+            u"%s（第 %d 次）" % (detail, self._refresh_attempt)
+        )
+        if self._refresh_attempt < 2:
+            self._refresh_attempt += 1
+            self._refresh_phase = u"other"
+            self._refresh_wait_left = YEAR_SWITCH_SETTLE_SECONDS
+            self.status = u"切年份刷新重试…"
+            return
+        reason = self._refresh_reason
+        origin = self._refresh_origin
+        finish_soldout = self._refresh_finish_soldout
+        self._refresh_phase = None
         self._log(u"%s：切年份刷新失败" % reason)
-        return False
+        if finish_soldout:
+            self._finish(
+                True,
+                u"商品已售罄（切年份不可用，未能二次复核，结束）",
+            )
+            return
+        # 连点刷新失败回 READ；其余状态回到各自来源，不再 back 回列表。
+        destination = READ_DETAIL if origin == RAPID_BUY else origin
+        self._goto(destination, u"%s：刷新失败，继续识别…" % reason)
+
+    def _update_refresh_year(self, dt, now):
+        """推进一次切年份子状态机；本函数不调用 ``time.sleep``。"""
+        del now  # 子状态机只消费单调的 dt，不依赖墙钟。
+        if self._refresh_phase is None:
+            self._goto(READ_DETAIL, u"刷新状态缺失，重新识别按钮…")
+            return
+        if self._refresh_wait_left > 0.0:
+            self._refresh_wait_left -= dt
+            if self._refresh_wait_left > 0.0:
+                self.status = u"等待 SKU 刷新（第 %d 次）…" \
+                    % self._refresh_attempt
+                return
+
+        if self._refresh_phase == u"other":
+            if self._click_year_cell(self._refresh_other):
+                self._refresh_phase = u"target"
+                self._refresh_wait_left = YEAR_SWITCH_SETTLE_SECONDS
+                self.status = u"已切到 %s，等待 SKU 数据…" \
+                    % self._refresh_other
+            else:
+                self._refresh_retry_or_fail(
+                    u"切年份刷新：点不中 %s" % self._refresh_other
+                )
+            return
+
+        if self._refresh_phase == u"target":
+            if self._click_year_cell(self._refresh_target):
+                self._refresh_phase = u"confirm"
+                self._refresh_wait_left = YEAR_SWITCH_SETTLE_SECONDS
+                self.status = u"已点回 %s，确认详情页…" \
+                    % self._refresh_target
+            else:
+                self._refresh_retry_or_fail(
+                    u"切年份刷新：点不回 %s" % self._refresh_target
+                )
+            return
+
+        if self._refresh_phase == u"confirm":
+            # 必须直接读取当前详情节点；点击前的快照不能作为切换成功证据。
+            if self._detail_visible():
+                self._left_target_year = False
+                self._log(
+                    u"切年份刷新完成：%s → %s → %s"
+                    % (self._refresh_target, self._refresh_other,
+                       self._refresh_target)
+                )
+                self._refresh_phase = None
+                self._goto(
+                    SELECT_QTY,
+                    u"%s（切年份刷新）…" % self._refresh_reason,
+                )
+            else:
+                self._refresh_retry_or_fail(u"切年份后已不在详情页")
+            return
+
+        self._refresh_retry_or_fail(u"未知刷新阶段 %s" % self._refresh_phase)
 
     # ---------------- SELECT_YEAR ----------------
     def _update_select_year(self, dt, now):
@@ -1789,7 +2042,12 @@ class FlowCore(object):
         降到 2 次，按钮变黄到第一击的发现延迟约减半。
         """
         self._read_phase = not self._read_phase
-        buy_visible = self._any_text(BUY_NOW_TEXTS)
+        snapshot = self._latest_screen_snapshot()
+        recognition = snapshot.recognition if snapshot is not None else None
+        buy_visible = (
+            recognition.buy_text is not None
+            if recognition is not None else self._any_text(BUY_NOW_TEXTS)
+        )
         color = self._button_color_state() if buy_visible else None
 
         # 1) 可点：按钮文字是立即抢购，且颜色不是灰
@@ -1861,7 +2119,9 @@ class FlowCore(object):
         #    再次读到的按钮仍为售罄才结束（防 H5 缓存旧状态误判）。
         #    合并一次遍历（L2）+ 分拍检查（减负：单数拍查售罄）
         sold_out = False
-        if self._read_phase:
+        if recognition is not None:
+            sold_out = recognition.sold_out
+        elif self._read_phase:
             sold_out = self._sold_out_visible()
         if sold_out:
             if self._soldout_pending:
@@ -1884,7 +2144,10 @@ class FlowCore(object):
         # 3) 开售时间（整段精确匹配，排除按钮上方的说明文字）
         #    分拍检查（减负：双数拍查时间）；连续 N 次读数一致即采信
         hits = []
-        if not self._read_phase:
+        if recognition is not None:
+            if recognition.sale_time:
+                hits = [recognition.sale_time]
+        elif not self._read_phase:
             hits = self._button_time_hits()
         if hits:
             hhmm = hits[0]
@@ -1949,14 +2212,27 @@ class FlowCore(object):
                 )
                 return
 
-        # 3) 点一次（按钮区优先，失败退回全页节点点击）
+        # 3) 点一次（按钮区优先，失败退回全页节点点击）。
+        # 点击后的弹窗/订单判断只接受「点击结束后才开始 dump」的快照；
+        # 本拍若尚未采到，立即回退直接桥接，绝不拿点击前页面停手。
+        sample_sequence = self._latest_sample_sequence()
         hit = self._tap_buy()
         clicked = hit is not None
+        clicked_at = time.monotonic() if clicked else None
+        snapshot = self._latest_screen_snapshot(
+            after_sequence=sample_sequence if clicked else None,
+            started_after=clicked_at,
+        )
+        recognition = snapshot.recognition if snapshot is not None else None
 
         # 3b) 售罄检查：点不中时必查（按钮文字消失）；点位正常时
         #     每 5 次点击才查一次，且合并一次遍历（L2）。
         if not clicked or self._rapid_click_count % 5 == 0:
-            if self._sold_out_visible():
+            sold_out = (
+                recognition.sold_out
+                if recognition is not None else self._sold_out_visible()
+            )
+            if sold_out:
                 self._soldout_pending = True
                 self._log(
                     u"识别到「已售罄」，停止连点，"
@@ -1983,12 +2259,20 @@ class FlowCore(object):
                 )
 
         # 4) 点完立刻判界面变化：订单/支付页 → 成功（只上报不操作）
-        if self._order_page_visible():
+        order_page = (
+            recognition.order_page
+            if recognition is not None else self._order_page_visible()
+        )
+        if order_page:
             self._on_order_page()
             return
 
         # 5) 安全组件验证弹窗 → 立即停手等待人工验证
-        if self._verify_popup_visible():
+        verify_popup = (
+            recognition.verify_popup
+            if recognition is not None else self._verify_popup_visible()
+        )
+        if verify_popup:
             self._log(
                 u"出现安全组件验证弹窗，立即停止点击，等待人工验证"
             )
@@ -1998,8 +2282,13 @@ class FlowCore(object):
 
         # 6) 并发提示（人数过多 Toast）：页面不变，继续点，只统计+节流日志。
         #    每 SOFT_HINT_CHECK_EVERY 次点击才多付一次全树扫描。
-        if clicked and self._rapid_click_count % SOFT_HINT_CHECK_EVERY == 0 \
-                and self._soft_hint_visible():
+        soft_hint = False
+        if clicked and self._rapid_click_count % SOFT_HINT_CHECK_EVERY == 0:
+            soft_hint = (
+                recognition.soft_hint
+                if recognition is not None else self._soft_hint_visible()
+            )
+        if soft_hint:
             self._soft_hint_count += 1
             last = self._soft_hint_logged
             if last is None or (now - last).total_seconds() \
@@ -2133,28 +2422,29 @@ class FlowCore(object):
                 self._log(
                     u"距开售 %.0f 秒，先切一次年份预热 SKU…" % remaining
                 )
-                # 新模型不离开详情页：预热改成页内切一次年份，
-                # 让 H5 把该 SKU 的数据先拉一遍。
-                self._switch_year()
+                # 新模型不离开详情页：预热改成页内切到邻格年份，
+                # 让 H5 把 SKU 数据先拉一遍；已经切过去了就跳过。
+                if not self._left_target_year:
+                    self._leave_target_year()
                 return
 
         # 等待期间补做「切到邻格年份」：切失败也不返回上一层，只重试。
         # 5 秒一次，避免把等待期变成高频点击。
         if self._pending_switch and now < self.session_target:
             if self._reenter_next_at is None or now >= self._reenter_next_at:
-                if self._switch_year():
+                if self._leave_target_year():
                     self._pending_switch = False
                 else:
                     self._reenter_next_at = now + timedelta(seconds=5.0)
             self.status = (
                 u"等待开售整点 %s…"
-                % self.session_target.strftime(u"%H:%M:%S")
+                % format_time_ms(self.session_target)
             )
             return
 
         if now < self.session_target:
             self.status = u"等待开售整点 %s…" \
-                % self.session_target.strftime(u"%H:%M:%S")
+                % format_time_ms(self.session_target)
             return
 
         # 重进节流：两次刷新重进之间至少间隔 REENTER_MIN_INTERVAL
@@ -2213,6 +2503,8 @@ class FlowCore(object):
                     self._buy_confirm_count = 0
                     return
             if self._click_year_cell(target_year):
+                # 点回目标年份 = 一次真正的 SKU 切换，按钮随之刷新
+                self._left_target_year = False
                 self._log(
                     u"开售整点到达，点回目标年份 %s 刷新 SKU" % target_year
                 )

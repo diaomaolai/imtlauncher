@@ -63,7 +63,7 @@ class AppLogger(object):
     def log(self, message):
         """记录一行：[HH:MM:SS] message"""
         line = u"[%s] %s" % (
-            datetime.now().strftime(u"%H:%M:%S"),
+            datetime.now().strftime(u"%H:%M:%S.%f")[:-3],
             message,
         )
         print(line)

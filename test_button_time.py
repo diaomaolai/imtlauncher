@@ -110,6 +110,26 @@ class ButtonTimeTest(unittest.TestCase):
         self.assertEqual(bridge.backs, 0)
         self.assertTrue(flow._pending_switch)
 
+    def test_same_slot_preserves_user_milliseconds(self):
+        """按钮同为 09:00 时，保留用户设置的 09:00:00.350。"""
+        flow = FlowCore(FakeBridge())
+        flow.reset(datetime(2026, 11, 2, 9, 0, 0, 350000))
+        now = datetime(2026, 11, 2, 8, 59, 0)
+        self.assertTrue(flow._handle_sale_time(u"09:00", now))
+        self.assertEqual(
+            flow.session_target, datetime(2026, 11, 2, 9, 0, 0, 350000)
+        )
+
+    def test_different_slot_starts_at_zero_milliseconds(self):
+        """按钮改报 09:05 时，使用新场次的 09:05:00.000。"""
+        flow = FlowCore(FakeBridge())
+        flow.reset(datetime(2026, 11, 2, 9, 0, 0, 350000))
+        now = datetime(2026, 11, 2, 8, 59, 0)
+        self.assertTrue(flow._handle_sale_time(u"09:05", now))
+        self.assertEqual(
+            flow.session_target, datetime(2026, 11, 2, 9, 5, 0, 0)
+        )
+
     def test_restock_prefix_is_matched(self):
         """实拍格式「补货中 ~ 09:25投放」：整段匹配要能取到 09:25"""
         bridge = FakeBridge()
