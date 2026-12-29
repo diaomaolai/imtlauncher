@@ -24,6 +24,16 @@ jobs:
             libltdl-dev pkg-config zlib1g-dev libncurses-dev libstdc++6 \
             cmake libffi-dev libssl-dev build-essential ccache
 
+      - name: Provide Apache ANT for Buildozer (skip archive.apache.org)
+        run: |
+          # archive.apache.org 在 GitHub runner 上被 reset，Buildozer 自带的
+          # 下载会卡死/失败。改用 Ubuntu 源的 ant，放进 Buildozer 期望的位置。
+          sudo apt-get install -y ant
+          ANT_DIR="$HOME/.buildozer/android/platform/apache-ant-1.9.4"
+          mkdir -p "$ANT_DIR/bin"
+          ln -sf /usr/bin/ant "$ANT_DIR/bin/ant"
+          "$ANT_DIR/bin/ant" -version
+
       - name: Prepare pinned python-for-android (v2026.05.09)
         run: |
           # 克隆到项目目录外，避免 p4a 源码被当成 APP 资源打包
